@@ -1,0 +1,15 @@
+[all]
+localhost ansible_connection=local
+
+[eks_nodes]
+# Add EKS node IPs here if needed
+# node1 ansible_host=10.0.1.10
+# node2 ansible_host=10.0.1.11
+
+[app_servers]
+localhost
+
+[local]
+localhost
+
+

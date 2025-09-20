@@ -1,0 +1,17 @@
+---
+# Ansible Galaxy requirements
+collections:
+  - name: community.aws
+    version: ">= 5.0.0"
+  - name: kubernetes.core
+    version: ">= 2.0.0"
+  - name: community.general
+    version: ">= 5.0.0"
+
+roles:
+  - name: geerlingguy.docker
+    version: ">= 4.0.0"
+  - name: geerlingguy.pip
+    version: ">= 1.0.0"
+
+

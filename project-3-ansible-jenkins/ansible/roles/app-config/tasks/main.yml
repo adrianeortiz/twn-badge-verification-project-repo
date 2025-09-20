@@ -1,0 +1,85 @@
+---
+# Application configuration tasks
+- name: Create application configuration directory
+  file:
+    path: "{{ app_config_dir | default('/opt/app/config') }}"
+    state: directory
+    owner: "{{ app_user | default('app') }}"
+    group: "{{ app_group | default('app') }}"
+    mode: "0755"
+
+- name: Render application configuration
+  template:
+    src: "app.conf.j2"
+    dest: "{{ app_config_dir | default('/opt/app/config') }}/app.conf"
+    owner: "{{ app_user | default('app') }}"
+    group: "{{ app_group | default('app') }}"
+    mode: "0644"
+  notify: restart application
+
+- name: Render environment configuration
+  template:
+    src: "environment.j2"
+    dest: "{{ app_config_dir | default('/opt/app/config') }}/environment"
+    owner: "{{ app_user | default('app') }}"
+    group: "{{ app_group | default('app') }}"
+    mode: "0644"
+  notify: restart application
+
+- name: Render logging configuration
+  template:
+    src: "logging.conf.j2"
+    dest: "{{ app_config_dir | default('/opt/app/config') }}/logging.conf"
+    owner: "{{ app_user | default('app') }}"
+    group: "{{ app_group | default('app') }}"
+    mode: "0644"
+  notify: restart application
+
+- name: Create application startup script
+  template:
+    src: "startup.sh.j2"
+    dest: "{{ app_home | default('/opt/app') }}/startup.sh"
+    owner: "{{ app_user | default('app') }}"
+    group: "{{ app_group | default('app') }}"
+    mode: "0755"
+  notify: restart application
+
+- name: Create systemd service file
+  template:
+    src: "app.service.j2"
+    dest: "/etc/systemd/system/{{ app_name | default('app') }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - reload systemd
+    - restart application
+
+- name: Enable and start service
+  systemd:
+    name: "{{ app_name | default('app') }}"
+    enabled: yes
+    state: started
+    daemon_reload: yes
+
+- name: Verify configuration
+  command: "{{ app_home | default('/opt/app') }}/startup.sh --validate"
+  register: config_validation
+  changed_when: false
+  failed_when: config_validation.rc != 0
+
+- name: Display configuration status
+  debug:
+    msg: "{{ config_validation.stdout }}"
+
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
+
+    - name: restart application
+      systemd:
+        name: "{{ app_name | default('app') }}"
+        state: restarted
+
+

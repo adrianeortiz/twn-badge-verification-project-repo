@@ -1,0 +1,47 @@
+---
+# Global variables for all hosts
+app_name: "cicd-ansible-demo"
+app_version: "{{ app_version | default('1.0.0') }}"
+app_namespace: "{{ app_namespace | default('demo') }}"
+app_user: "app"
+app_group: "app"
+app_home: "/opt/app"
+
+# AWS Configuration
+aws_region: "{{ aws_region | default('us-west-2') }}"
+aws_account_id: "{{ aws_account_id | default('123456789012') }}"
+
+# ECR Configuration
+ecr_repo: "{{ ecr_repo | default('twn-demo-ansible') }}"
+image_name: "{{ image_name | default('app') }}"
+image_tag: "{{ image_tag | default('latest') }}"
+
+# EKS Configuration
+eks_cluster: "{{ eks_cluster | default('twn-eks') }}"
+
+# Application Configuration
+environment: "{{ environment | default('production') }}"
+debug: "{{ debug | default('false') }}"
+log_level: "{{ log_level | default('info') }}"
+max_workers: "{{ max_workers | default('2') }}"
+port: "{{ port | default('8080') }}"
+
+# Database Configuration
+database_host: "{{ database_host | default('localhost') }}"
+database_port: "{{ database_port | default('5432') }}"
+database_name: "{{ database_name | default('app') }}"
+database_user: "{{ database_user | default('app') }}"
+
+# API Configuration
+api_timeout: "{{ api_timeout | default('30') }}"
+api_retries: "{{ api_retries | default('3') }}"
+
+# Monitoring Configuration
+monitoring_enabled: "{{ monitoring_enabled | default('true') }}"
+metrics_port: "{{ metrics_port | default('9090') }}"
+
+# Security Configuration
+jwt_secret: "{{ jwt_secret | default('changeme') }}"
+api_secret: "{{ api_secret | default('changeme') }}"
+
+

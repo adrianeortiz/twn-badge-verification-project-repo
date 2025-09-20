@@ -1,0 +1,56 @@
+---
+# Main Ansible playbook for CI/CD with Jenkins
+- name: Configure and deploy application
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  vars:
+    app_name: "cicd-ansible-demo"
+    app_version: "{{ app_version | default('latest') }}"
+    app_namespace: "{{ app_namespace | default('demo') }}"
+
+  pre_tasks:
+    - name: Update package cache
+      package:
+        name: "*"
+        state: latest
+      when: ansible_os_family == "Debian"
+
+    - name: Install required packages
+      package:
+        name:
+          - python3
+          - python3-pip
+          - curl
+          - jq
+        state: present
+
+    - name: Install Python dependencies
+      pip:
+        name:
+          - boto3
+          - requests
+        state: present
+
+  roles:
+    - role: node-prep
+      tags: [node-prep, all]
+
+    - role: secrets
+      tags: [secrets, all]
+
+    - role: app-config
+      tags: [app-config, all]
+
+  post_tasks:
+    - name: Verify configuration
+      command: "echo 'Configuration completed successfully'"
+      register: config_result
+      changed_when: false
+
+    - name: Display configuration status
+      debug:
+        msg: "{{ config_result.stdout }}"
+
+

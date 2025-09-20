@@ -1,0 +1,31 @@
+---
+# Application configuration variables
+app_name: "cicd-ansible-demo"
+app_user: "app"
+app_group: "app"
+app_home: "/opt/app"
+app_config_dir: "/opt/app/config"
+
+# Application settings
+app_version: "{{ app_version | default('1.0.0') }}"
+app_environment: "{{ environment | default('production') }}"
+app_debug: "{{ debug | default('false') }}"
+app_log_level: "{{ log_level | default('info') }}"
+app_max_workers: "{{ max_workers | default('2') }}"
+app_port: "{{ port | default('8080') }}"
+
+# Database settings
+db_host: "{{ database_host | default('localhost') }}"
+db_port: "{{ database_port | default('5432') }}"
+db_name: "{{ database_name | default('app') }}"
+db_user: "{{ database_user | default('app') }}"
+
+# API settings
+api_timeout: "{{ api_timeout | default('30') }}"
+api_retries: "{{ api_retries | default('3') }}"
+
+# Monitoring settings
+monitoring_enabled: "{{ monitoring_enabled | default('true') }}"
+metrics_port: "{{ metrics_port | default('9090') }}"
+
+

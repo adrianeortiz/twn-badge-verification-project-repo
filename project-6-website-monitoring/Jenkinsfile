@@ -1,0 +1,455 @@
+pipeline {
+  agent any
+  
+  environment {
+    AWS_REGION = credentials('AWS_REGION')
+    AWS_ACCOUNT_ID = credentials('AWS_ACCOUNT_ID')
+    ECR_REPO = "${IMAGE_NAME ?: 'twn-demo-monitoring'}"
+    VERSION_FILE = 'VERSION'
+    EKS_CLUSTER = credentials('EKS_CLUSTER')
+    EKS_NAMESPACE = credentials('EKS_NAMESPACE')
+    MONITORING_URL = credentials('MONITORING_URL') ?: 'http://web-app:8080'
+    IMAGE = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}"
+  }
+  
+  options {
+    timestamps()
+    ansiColor('xterm')
+    timeout(time: 45, unit: 'MINUTES')
+  }
+  
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          if (!fileExists(VERSION_FILE)) {
+            writeFile file: VERSION_FILE, text: '0.1.0'
+          }
+        }
+      }
+    }
+    
+    stage('Setup') {
+      steps {
+        sh '''
+          echo "Setting up environment..."
+          aws --version
+          kubectl version --client
+          docker --version
+          python3 --version
+          
+          # Configure AWS CLI
+          aws configure set region $AWS_REGION
+          
+          # Login to ECR
+          echo "Logging into ECR..."
+          aws ecr get-login-password --region $AWS_REGION | \
+            docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+          
+          # Create ECR repositories if they don't exist
+          echo "Ensuring ECR repositories exist..."
+          aws ecr describe-repositories --repository-names ${ECR_REPO}-web --region $AWS_REGION || \
+            aws ecr create-repository --repository-name ${ECR_REPO}-web --region $AWS_REGION
+          aws ecr describe-repositories --repository-names ${ECR_REPO}-probe --region $AWS_REGION || \
+            aws ecr create-repository --repository-name ${ECR_REPO}-probe --region $AWS_REGION
+          aws ecr describe-repositories --repository-names ${ECR_REPO}-recovery --region $AWS_REGION || \
+            aws ecr create-repository --repository-name ${ECR_REPO}-recovery --region $AWS_REGION
+        '''
+      }
+    }
+    
+    stage('Build & Push Images') {
+      steps {
+        sh '''
+          echo "Building and pushing monitoring images..."
+          
+          # Get current version
+          VERSION=$(cat $VERSION_FILE)
+          echo "Current version: $VERSION"
+          
+          # Build Web application
+          echo "Building Web application..."
+          docker build -t $IMAGE-web:$VERSION -t $IMAGE-web:latest ./web
+          
+          # Build Synthetic probe
+          echo "Building Synthetic probe..."
+          docker build -t $IMAGE-probe:$VERSION -t $IMAGE-probe:latest ./monitoring/synthetic-probe
+          
+          # Build Recovery automation
+          echo "Building Recovery automation..."
+          docker build -t $IMAGE-recovery:$VERSION -t $IMAGE-recovery:latest ./monitoring/recovery
+          
+          # Push Web application to ECR
+          echo "Pushing Web application to ECR..."
+          docker push $IMAGE-web:$VERSION
+          docker push $IMAGE-web:latest
+          
+          # Push Synthetic probe to ECR
+          echo "Pushing Synthetic probe to ECR..."
+          docker push $IMAGE-probe:$VERSION
+          docker push $IMAGE-probe:latest
+          
+          # Push Recovery automation to ECR
+          echo "Pushing Recovery automation to ECR..."
+          docker push $IMAGE-recovery:$VERSION
+          docker push $IMAGE-recovery:latest
+          
+          echo "Images pushed successfully:"
+          echo "  Web: $IMAGE-web:$VERSION"
+          echo "  Probe: $IMAGE-probe:$VERSION"
+          echo "  Recovery: $IMAGE-recovery:$VERSION"
+        '''
+      }
+    }
+    
+    stage('Version Bump + Commit') {
+      steps {
+        sh '''
+          echo "Bumping version and committing..."
+          
+          # Bump version using Python script
+          python3 scripts/bump_version.py $VERSION_FILE patch
+          NEW_VERSION=$(cat $VERSION_FILE)
+          echo "New version: $NEW_VERSION"
+          
+          # Configure git
+          git config user.email "ci@jenkins.local"
+          git config user.name "Jenkins CI"
+          
+          # Commit and push version change
+          git add $VERSION_FILE
+          git commit -m "ci: bump version to ${NEW_VERSION} [skip ci]"
+          git push origin HEAD:${BRANCH_NAME:-main}
+          
+          echo "Version bumped and committed: $NEW_VERSION"
+        '''
+      }
+    }
+    
+    stage('Deploy to EKS') {
+      steps {
+        sh '''
+          echo "Deploying monitoring stack to EKS..."
+          
+          # Configure kubectl for EKS
+          aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+          
+          # Create namespace if it doesn't exist
+          kubectl create namespace $EKS_NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
+          
+          # Get current version
+          VERSION=$(cat $VERSION_FILE)
+          
+          # Deploy Web application
+          echo "Deploying Web application..."
+          kubectl apply -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-app
+  namespace: $EKS_NAMESPACE
+  labels:
+    app: web-app
+    version: $VERSION
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web-app
+  template:
+    metadata:
+      labels:
+        app: web-app
+        version: $VERSION
+    spec:
+      containers:
+      - name: web-app
+        image: $IMAGE-web:$VERSION
+        ports:
+        - containerPort: 8080
+        env:
+        - name: APP_VERSION
+          value: "$VERSION"
+        - name: ENVIRONMENT
+          value: "production"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-app-service
+  namespace: $EKS_NAMESPACE
+  labels:
+    app: web-app
+spec:
+  selector:
+    app: web-app
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080
+    protocol: TCP
+  type: ClusterIP
+EOF
+          
+          # Deploy Synthetic probe
+          echo "Deploying Synthetic probe..."
+          kubectl apply -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-probe
+  namespace: $EKS_NAMESPACE
+  labels:
+    app: synthetic-probe
+    version: $VERSION
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-probe
+  template:
+    metadata:
+      labels:
+        app: synthetic-probe
+        version: $VERSION
+    spec:
+      containers:
+      - name: synthetic-probe
+        image: $IMAGE-probe:$VERSION
+        env:
+        - name: MONITORING_URL
+          value: "$MONITORING_URL"
+        - name: PROBE_TIMEOUT
+          value: "30"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+EOF
+          
+          # Deploy Recovery automation
+          echo "Deploying Recovery automation..."
+          kubectl apply -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recovery-automation
+  namespace: $EKS_NAMESPACE
+  labels:
+    app: recovery-automation
+    version: $VERSION
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: recovery-automation
+  template:
+    metadata:
+      labels:
+        app: recovery-automation
+        version: $VERSION
+    spec:
+      serviceAccountName: recovery-automation
+      containers:
+      - name: recovery-automation
+        image: $IMAGE-recovery:$VERSION
+        env:
+        - name: NAMESPACE
+          value: "$EKS_NAMESPACE"
+        - name: DEPLOYMENT_NAME
+          value: "web-app"
+        - name: RECOVERY_ACTION
+          value: "restart"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: recovery-automation
+  namespace: $EKS_NAMESPACE
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: $EKS_NAMESPACE
+  name: recovery-automation
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: recovery-automation
+  namespace: $EKS_NAMESPACE
+subjects:
+- kind: ServiceAccount
+  name: recovery-automation
+  namespace: $EKS_NAMESPACE
+roleRef:
+  kind: Role
+  name: recovery-automation
+  apiGroup: rbac.authorization.k8s.io
+EOF
+          
+          echo "Deployment completed successfully"
+        '''
+      }
+    }
+    
+    stage('Post-deploy Health Check') {
+      steps {
+        sh '''
+          echo "Running post-deployment health checks..."
+          
+          # Wait for deployments to be ready
+          python3 scripts/health_check.py \
+            --namespace $EKS_NAMESPACE \
+            --deployment web-app \
+            --timeout 120
+          
+          # Run synthetic probe
+          echo "Running synthetic probe..."
+          python3 scripts/synthetic_probe.py \
+            --url $MONITORING_URL \
+            --endpoints / /health /metrics \
+            --timeout 30 \
+            --exit-on-failure
+          
+          # Get service information
+          echo "Service status:"
+          kubectl get services -n $EKS_NAMESPACE
+          
+          echo "Deployment status:"
+          kubectl get deployments -n $EKS_NAMESPACE
+          
+          echo "Pod status:"
+          kubectl get pods -n $EKS_NAMESPACE
+          
+          echo "Health check completed successfully"
+        '''
+      }
+    }
+  }
+  
+  post {
+    always {
+      sh '''
+        echo "Cleaning up temporary files..."
+        rm -rf .k8s_out || true
+      '''
+    }
+    
+    success {
+      echo 'Pipeline completed successfully!'
+      sh '''
+        echo "Deployment Summary:"
+        echo "==================="
+        echo "Web Image: $IMAGE-web:$(cat $VERSION_FILE)"
+        echo "Probe Image: $IMAGE-probe:$(cat $VERSION_FILE)"
+        echo "Recovery Image: $IMAGE-recovery:$(cat $VERSION_FILE)"
+        echo "Namespace: $EKS_NAMESPACE"
+        echo "Cluster: $EKS_CLUSTER"
+        echo "Region: $AWS_REGION"
+        echo "Monitoring URL: $MONITORING_URL"
+      '''
+    }
+    
+    failure {
+      echo 'Pipeline failed. Attempting rollback...'
+      sh '''
+        echo "Attempting rollback..."
+        python3 scripts/rollback.py \
+          --namespace $EKS_NAMESPACE \
+          --deployment web-app || true
+        
+        echo "Rollback attempt completed"
+      '''
+    }
+    
+    cleanup {
+      sh '''
+        echo "Cleaning up Docker images..."
+        docker rmi $IMAGE-web:$(cat $VERSION_FILE) || true
+        docker rmi $IMAGE-web:latest || true
+        docker rmi $IMAGE-probe:$(cat $VERSION_FILE) || true
+        docker rmi $IMAGE-probe:latest || true
+        docker rmi $IMAGE-recovery:$(cat $VERSION_FILE) || true
+        docker rmi $IMAGE-recovery:latest || true
+      '''
+    }
+  }
+}

@@ -1,0 +1,243 @@
+pipeline {
+  agent any
+  
+  environment {
+    AWS_REGION = credentials('AWS_REGION')
+    AWS_ACCOUNT_ID = credentials('AWS_ACCOUNT_ID')
+    ECR_REPO = "${IMAGE_NAME ?: 'twn-demo-ansible'}"
+    VERSION_FILE = 'VERSION'
+    EKS_CLUSTER = credentials('EKS_CLUSTER')
+    EKS_NAMESPACE = credentials('EKS_NAMESPACE')
+    ANSIBLE_INVENTORY = 'ansible/inventory'
+    IMAGE = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}"
+  }
+  
+  options {
+    timestamps()
+    ansiColor('xterm')
+    timeout(time: 45, unit: 'MINUTES')
+  }
+  
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          // Ensure we have a VERSION file
+          if (!fileExists(VERSION_FILE)) {
+            writeFile file: VERSION_FILE, text: '0.1.0'
+          }
+        }
+      }
+    }
+    
+    stage('Ansible Setup') {
+      steps {
+        sh '''
+          echo "Setting up Ansible environment..."
+          
+          # Install Ansible if not present
+          if ! command -v ansible &> /dev/null; then
+            echo "Installing Ansible..."
+            pip3 install ansible
+          fi
+          
+          # Install Ansible requirements
+          echo "Installing Ansible requirements..."
+          python3 scripts/ansible_helper.py \
+            --action galaxy-install \
+            --requirements ansible/requirements.yml
+          
+          # Verify Ansible installation
+          ansible --version
+          ansible-galaxy --version
+        '''
+      }
+    }
+    
+    stage('Configuration') {
+      steps {
+        sh '''
+          echo "Running Ansible configuration playbooks..."
+          
+          # Run configuration playbook
+          python3 scripts/ansible_helper.py \
+            --action playbook \
+            --playbook ansible/playbooks/configure.yml \
+            --inventory $ANSIBLE_INVENTORY \
+            --extra-vars '{"app_version":"'$(cat $VERSION_FILE)'","app_namespace":"'$EKS_NAMESPACE'","aws_region":"'$AWS_REGION'","aws_account_id":"'$AWS_ACCOUNT_ID'"}'
+          
+          echo "Configuration completed successfully"
+        '''
+      }
+    }
+    
+    stage('Setup') {
+      steps {
+        sh '''
+          echo "Setting up environment..."
+          aws --version
+          kubectl version --client
+          docker --version
+          python3 --version
+          ansible --version
+          
+          # Configure AWS CLI
+          aws configure set region $AWS_REGION
+          
+          # Login to ECR
+          echo "Logging into ECR..."
+          aws ecr get-login-password --region $AWS_REGION | \
+            docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+          
+          # Create ECR repository if it doesn't exist
+          echo "Ensuring ECR repository exists..."
+          aws ecr describe-repositories --repository-names $ECR_REPO --region $AWS_REGION || \
+            aws ecr create-repository --repository-name $ECR_REPO --region $AWS_REGION
+        '''
+      }
+    }
+    
+    stage('Build & Push Image') {
+      steps {
+        sh '''
+          echo "Building and pushing Docker image..."
+          
+          # Get current version
+          VERSION=$(cat $VERSION_FILE)
+          echo "Current version: $VERSION"
+          
+          # Build Docker image
+          docker build -t $IMAGE:$VERSION -t $IMAGE:latest ./app
+          
+          # Push to ECR
+          echo "Pushing image to ECR..."
+          docker push $IMAGE:$VERSION
+          docker push $IMAGE:latest
+          
+          echo "Image pushed successfully: $IMAGE:$VERSION"
+        '''
+      }
+    }
+    
+    stage('Version Bump + Commit') {
+      steps {
+        sh '''
+          echo "Bumping version and committing..."
+          
+          # Bump version using Python script
+          python3 scripts/bump_version.py $VERSION_FILE patch
+          NEW_VERSION=$(cat $VERSION_FILE)
+          echo "New version: $NEW_VERSION"
+          
+          # Configure git
+          git config user.email "ci@jenkins.local"
+          git config user.name "Jenkins CI"
+          
+          # Commit and push version change
+          git add $VERSION_FILE
+          git commit -m "ci: bump version to ${NEW_VERSION} [skip ci]"
+          git push origin HEAD:${BRANCH_NAME:-main}
+          
+          echo "Version bumped and committed: $NEW_VERSION"
+        '''
+      }
+    }
+    
+    stage('Deploy to EKS') {
+      steps {
+        sh '''
+          echo "Deploying to EKS using Ansible..."
+          
+          # Configure kubectl for EKS
+          aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+          
+          # Create namespace if it doesn't exist
+          kubectl create namespace $EKS_NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
+          
+          # Get current version
+          VERSION=$(cat $VERSION_FILE)
+          
+          # Run deployment playbook
+          python3 scripts/ansible_helper.py \
+            --action playbook \
+            --playbook ansible/playbooks/deploy.yml \
+            --inventory $ANSIBLE_INVENTORY \
+            --extra-vars '{"app_version":"'$VERSION'","app_namespace":"'$EKS_NAMESPACE'","image_name":"'$IMAGE'","image_tag":"'$VERSION'","environment":"production"}'
+          
+          echo "Deployment completed successfully"
+        '''
+      }
+    }
+    
+    stage('Post-deploy Health Check') {
+      steps {
+        sh '''
+          echo "Running post-deployment health checks..."
+          
+          # Wait for deployment to be ready
+          python3 scripts/health_check.py \
+            --namespace $EKS_NAMESPACE \
+            --deployment app \
+            --timeout 120
+          
+          # Get service information
+          echo "Service status:"
+          kubectl get services -n $EKS_NAMESPACE
+          
+          echo "Deployment status:"
+          kubectl get deployments -n $EKS_NAMESPACE
+          
+          echo "Pod status:"
+          kubectl get pods -n $EKS_NAMESPACE
+          
+          echo "Health check completed successfully"
+        '''
+      }
+    }
+  }
+  
+  post {
+    always {
+      sh '''
+        echo "Cleaning up temporary files..."
+        rm -rf .k8s_out || true
+      '''
+    }
+    
+    success {
+      echo 'Pipeline completed successfully!'
+      sh '''
+        echo "Deployment Summary:"
+        echo "==================="
+        echo "Image: $IMAGE:$(cat $VERSION_FILE)"
+        echo "Namespace: $EKS_NAMESPACE"
+        echo "Cluster: $EKS_CLUSTER"
+        echo "Region: $AWS_REGION"
+        echo "Configuration: Ansible-managed"
+      '''
+    }
+    
+    failure {
+      echo 'Pipeline failed. Attempting rollback...'
+      sh '''
+        echo "Attempting rollback..."
+        python3 scripts/rollback.py \
+          --namespace $EKS_NAMESPACE \
+          --deployment app || true
+        
+        echo "Rollback attempt completed"
+      '''
+    }
+    
+    cleanup {
+      sh '''
+        echo "Cleaning up Docker images..."
+        docker rmi $IMAGE:$(cat $VERSION_FILE) || true
+        docker rmi $IMAGE:latest || true
+      '''
+    }
+  }
+}
+
+

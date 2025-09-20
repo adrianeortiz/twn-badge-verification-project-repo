@@ -1,0 +1,79 @@
+---
+# Configuration playbook for application settings
+- name: Configure application settings
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  vars:
+    app_name: "cicd-ansible-demo"
+    app_config_dir: "/opt/{{ app_name }}/config"
+    app_log_dir: "/var/log/{{ app_name }}"
+
+  tasks:
+    - name: Create application directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ app_user | default('app') }}"
+        group: "{{ app_group | default('app') }}"
+        mode: "0755"
+      loop:
+        - "{{ app_config_dir }}"
+        - "{{ app_log_dir }}"
+
+    - name: Render application configuration
+      template:
+        src: "app.conf.j2"
+        dest: "{{ app_config_dir }}/app.conf"
+        owner: "{{ app_user | default('app') }}"
+        group: "{{ app_group | default('app') }}"
+        mode: "0644"
+      notify: restart application
+
+    - name: Render environment configuration
+      template:
+        src: "environment.j2"
+        dest: "{{ app_config_dir }}/environment"
+        owner: "{{ app_user | default('app') }}"
+        group: "{{ app_group | default('app') }}"
+        mode: "0644"
+      notify: restart application
+
+    - name: Set up log rotation
+      template:
+        src: "logrotate.conf.j2"
+        dest: "/etc/logrotate.d/{{ app_name }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure systemd service
+      template:
+        src: "app.service.j2"
+        dest: "/etc/systemd/system/{{ app_name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - reload systemd
+        - restart application
+
+    - name: Enable and start service
+      systemd:
+        name: "{{ app_name }}"
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
+
+    - name: restart application
+      systemd:
+        name: "{{ app_name }}"
+        state: restarted
+
+

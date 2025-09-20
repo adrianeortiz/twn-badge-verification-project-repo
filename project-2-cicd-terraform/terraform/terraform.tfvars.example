@@ -1,0 +1,25 @@
+# AWS Configuration
+aws_region = "us-west-2"
+
+# Project Configuration
+project_name = "cicd-terraform-demo"
+environment  = "demo"
+
+# ECR Configuration
+ecr_repo_name = "twn-demo-tf"
+
+# EKS Configuration
+eks_cluster_name    = "twn-eks-tf"
+kubernetes_version  = "1.28"
+
+# VPC Configuration
+vpc_cidr                  = "10.0.0.0/16"
+availability_zones_count  = 2
+
+# Node Group Configuration
+node_instance_types = ["t3.medium"]
+node_desired_size   = 2
+node_max_size       = 4
+node_min_size       = 1
+
+

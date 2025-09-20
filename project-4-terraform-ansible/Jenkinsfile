@@ -1,0 +1,285 @@
+pipeline {
+  agent any
+  
+  environment {
+    AWS_REGION = credentials('AWS_REGION')
+    AWS_ACCOUNT_ID = credentials('AWS_ACCOUNT_ID')
+    ECR_REPO = "${IMAGE_NAME ?: 'twn-demo-tf-ansible'}"
+    VERSION_FILE = 'VERSION'
+    EKS_CLUSTER = credentials('EKS_CLUSTER')
+    EKS_NAMESPACE = credentials('EKS_NAMESPACE')
+    TF_WORKSPACE = credentials('TF_WORKSPACE') ?: 'default'
+    ANSIBLE_INVENTORY = 'ansible/inventory'
+    IMAGE = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}"
+  }
+  
+  options {
+    timestamps()
+    ansiColor('xterm')
+    timeout(time: 60, unit: 'MINUTES')
+  }
+  
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          if (!fileExists(VERSION_FILE)) {
+            writeFile file: VERSION_FILE, text: '0.1.0'
+          }
+        }
+      }
+    }
+    
+    stage('Terraform Validate') {
+      steps {
+        sh '''
+          echo "Validating Terraform configuration..."
+          python3 scripts/terraform_helper.py \
+            --action validate \
+            --terraform-dir terraform
+        '''
+      }
+    }
+    
+    stage('Terraform Plan') {
+      steps {
+        sh '''
+          echo "Planning Terraform changes..."
+          python3 scripts/terraform_helper.py \
+            --action plan \
+            --terraform-dir terraform \
+            --workspace $TF_WORKSPACE
+        '''
+      }
+    }
+    
+    stage('Terraform Apply') {
+      when {
+        anyOf {
+          branch 'main'
+          branch 'master'
+        }
+      }
+      steps {
+        sh '''
+          echo "Applying Terraform changes..."
+          python3 scripts/terraform_helper.py \
+            --action init \
+            --terraform-dir terraform \
+            --workspace $TF_WORKSPACE
+          
+          python3 scripts/terraform_helper.py \
+            --action apply \
+            --terraform-dir terraform \
+            --workspace $TF_WORKSPACE \
+            --auto-approve
+          
+          echo "Terraform apply completed"
+        '''
+      }
+    }
+    
+    stage('Ansible Setup') {
+      steps {
+        sh '''
+          echo "Setting up Ansible environment..."
+          
+          # Install Ansible if not present
+          if ! command -v ansible &> /dev/null; then
+            echo "Installing Ansible..."
+            pip3 install ansible
+          fi
+          
+          # Install Ansible requirements
+          echo "Installing Ansible requirements..."
+          python3 scripts/ansible_helper.py \
+            --action galaxy-install \
+            --requirements ansible/requirements.yml
+          
+          # Verify Ansible installation
+          ansible --version
+        '''
+      }
+    }
+    
+    stage('Cluster Setup') {
+      steps {
+        sh '''
+          echo "Setting up EKS cluster with Ansible..."
+          
+          # Get EKS cluster name from Terraform output
+          EKS_CLUSTER_NAME=$(python3 scripts/terraform_helper.py \
+            --action output \
+            --terraform-dir terraform \
+            --output-name eks_cluster_name | jq -r '.eks_cluster_name')
+          
+          echo "EKS Cluster: $EKS_CLUSTER_NAME"
+          
+          # Configure kubectl for EKS
+          aws eks update-kubeconfig --name $EKS_CLUSTER_NAME --region $AWS_REGION
+          
+          # Run cluster setup playbook
+          python3 scripts/ansible_helper.py \
+            --action playbook \
+            --playbook ansible/playbooks/cluster-setup.yml \
+            --inventory $ANSIBLE_INVENTORY \
+            --extra-vars '{"eks_cluster":"'$EKS_CLUSTER_NAME'","aws_region":"'$AWS_REGION'"}'
+          
+          echo "Cluster setup completed"
+        '''
+      }
+    }
+    
+    stage('Build & Push Image') {
+      steps {
+        sh '''
+          echo "Building and pushing Docker image..."
+          
+          # Get ECR repository URL from Terraform output
+          ECR_URL=$(python3 scripts/terraform_helper.py \
+            --action output \
+            --terraform-dir terraform \
+            --output-name ecr_repository_url | jq -r '.ecr_repository_url')
+          
+          echo "ECR Repository URL: $ECR_URL"
+          
+          # Configure AWS CLI
+          aws configure set region $AWS_REGION
+          
+          # Login to ECR
+          aws ecr get-login-password --region $AWS_REGION | \
+            docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+          
+          # Get current version
+          VERSION=$(cat $VERSION_FILE)
+          echo "Current version: $VERSION"
+          
+          # Build Docker image
+          docker build -t $IMAGE:$VERSION -t $IMAGE:latest ./app
+          
+          # Push to ECR
+          docker push $IMAGE:$VERSION
+          docker push $IMAGE:latest
+          
+          echo "Image pushed successfully: $IMAGE:$VERSION"
+        '''
+      }
+    }
+    
+    stage('Version Bump + Commit') {
+      steps {
+        sh '''
+          echo "Bumping version and committing..."
+          
+          # Bump version using Python script
+          python3 scripts/bump_version.py $VERSION_FILE patch
+          NEW_VERSION=$(cat $VERSION_FILE)
+          echo "New version: $NEW_VERSION"
+          
+          # Configure git
+          git config user.email "ci@jenkins.local"
+          git config user.name "Jenkins CI"
+          
+          # Commit and push version change
+          git add $VERSION_FILE
+          git commit -m "ci: bump version to ${NEW_VERSION} [skip ci]"
+          git push origin HEAD:${BRANCH_NAME:-main}
+          
+          echo "Version bumped and committed: $NEW_VERSION"
+        '''
+      }
+    }
+    
+    stage('Deploy to EKS') {
+      steps {
+        sh '''
+          echo "Deploying to EKS using Ansible..."
+          
+          # Get current version
+          VERSION=$(cat $VERSION_FILE)
+          
+          # Run deployment playbook
+          python3 scripts/ansible_helper.py \
+            --action playbook \
+            --playbook ansible/playbooks/deploy.yml \
+            --inventory $ANSIBLE_INVENTORY \
+            --extra-vars '{"app_version":"'$VERSION'","app_namespace":"'$EKS_NAMESPACE'","image_name":"'$IMAGE'","image_tag":"'$VERSION'","environment":"production"}'
+          
+          echo "Deployment completed successfully"
+        '''
+      }
+    }
+    
+    stage('Post-deploy Health Check') {
+      steps {
+        sh '''
+          echo "Running post-deployment health checks..."
+          
+          # Wait for deployment to be ready
+          python3 scripts/health_check.py \
+            --namespace $EKS_NAMESPACE \
+            --deployment app \
+            --timeout 120
+          
+          # Get service information
+          echo "Service status:"
+          kubectl get services -n $EKS_NAMESPACE
+          
+          echo "Deployment status:"
+          kubectl get deployments -n $EKS_NAMESPACE
+          
+          echo "Pod status:"
+          kubectl get pods -n $EKS_NAMESPACE
+          
+          echo "Health check completed successfully"
+        '''
+      }
+    }
+  }
+  
+  post {
+    always {
+      sh '''
+        echo "Cleaning up temporary files..."
+        rm -rf .k8s_out || true
+      '''
+    }
+    
+    success {
+      echo 'Pipeline completed successfully!'
+      sh '''
+        echo "Deployment Summary:"
+        echo "==================="
+        echo "Image: $IMAGE:$(cat $VERSION_FILE)"
+        echo "Namespace: $EKS_NAMESPACE"
+        echo "Cluster: $EKS_CLUSTER"
+        echo "Region: $AWS_REGION"
+        echo "Infrastructure: Terraform-managed"
+        echo "Configuration: Ansible-managed"
+      '''
+    }
+    
+    failure {
+      echo 'Pipeline failed. Attempting rollback...'
+      sh '''
+        echo "Attempting rollback..."
+        python3 scripts/rollback.py \
+          --namespace $EKS_NAMESPACE \
+          --deployment app || true
+        
+        echo "Rollback attempt completed"
+      '''
+    }
+    
+    cleanup {
+      sh '''
+        echo "Cleaning up Docker images..."
+        docker rmi $IMAGE:$(cat $VERSION_FILE) || true
+        docker rmi $IMAGE:latest || true
+      '''
+    }
+  }
+}
+
+

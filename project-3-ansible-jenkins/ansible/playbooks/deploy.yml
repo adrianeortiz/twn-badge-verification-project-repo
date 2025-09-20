@@ -1,0 +1,167 @@
+---
+# Deployment playbook for Kubernetes
+- name: Deploy application to Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: no
+
+  vars:
+    app_name: "cicd-ansible-demo"
+    app_version: "{{ app_version | default('latest') }}"
+    app_namespace: "{{ app_namespace | default('demo') }}"
+    image_name: "{{ image_name | default('app') }}"
+    image_tag: "{{ image_tag | default('latest') }}"
+
+  tasks:
+    - name: Create namespace
+      kubernetes.core.k8s:
+        name: "{{ app_namespace }}"
+        api_version: v1
+        kind: Namespace
+        state: present
+
+    - name: Deploy application
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: "{{ app_name }}"
+            namespace: "{{ app_namespace }}"
+            labels:
+              app: "{{ app_name }}"
+              version: "{{ app_version }}"
+              managed-by: ansible
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app: "{{ app_name }}"
+            template:
+              metadata:
+                labels:
+                  app: "{{ app_name }}"
+                  version: "{{ app_version }}"
+                  managed-by: ansible
+              spec:
+                containers:
+                  - name: "{{ app_name }}"
+                    image: "{{ image_name }}:{{ image_tag }}"
+                    ports:
+                      - containerPort: 8080
+                    env:
+                      - name: APP_VERSION
+                        value: "{{ app_version }}"
+                      - name: ENVIRONMENT
+                        value: "{{ environment | default('production') }}"
+                      - name: CONFIGURATION
+                        value: "ansible-managed"
+                    resources:
+                      requests:
+                        memory: "128Mi"
+                        cpu: "100m"
+                      limits:
+                        memory: "256Mi"
+                        cpu: "200m"
+                    livenessProbe:
+                      httpGet:
+                        path: /health
+                        port: 8080
+                      initialDelaySeconds: 30
+                      periodSeconds: 10
+                      timeoutSeconds: 5
+                      failureThreshold: 3
+                    readinessProbe:
+                      httpGet:
+                        path: /health
+                        port: 8080
+                      initialDelaySeconds: 5
+                      periodSeconds: 5
+                      timeoutSeconds: 3
+                      failureThreshold: 3
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 1000
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop:
+                          - ALL
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 1000
+                  fsGroup: 1000
+
+    - name: Create service
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: "{{ app_name }}-service"
+            namespace: "{{ app_namespace }}"
+            labels:
+              app: "{{ app_name }}"
+              managed-by: ansible
+          spec:
+            selector:
+              app: "{{ app_name }}"
+            ports:
+              - name: http
+                port: 80
+                targetPort: 8080
+                protocol: TCP
+            type: ClusterIP
+
+    - name: Create ingress
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: "{{ app_name }}-ingress"
+            namespace: "{{ app_namespace }}"
+            labels:
+              app: "{{ app_name }}"
+              managed-by: ansible
+            annotations:
+              kubernetes.io/ingress.class: "alb"
+              alb.ingress.kubernetes.io/scheme: internet-facing
+              alb.ingress.kubernetes.io/target-type: ip
+              alb.ingress.kubernetes.io/healthcheck-path: /health
+              alb.ingress.kubernetes.io/healthcheck-interval-seconds: "15"
+              alb.ingress.kubernetes.io/healthcheck-timeout-seconds: "5"
+              alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+              alb.ingress.kubernetes.io/unhealthy-threshold-count: "2"
+          spec:
+            rules:
+              - http:
+                  paths:
+                    - path: /
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: "{{ app_name }}-service"
+                          port:
+                            number: 80
+
+    - name: Wait for deployment to be ready
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ app_name }}"
+        namespace: "{{ app_namespace }}"
+        wait: true
+        wait_condition:
+          type: Available
+          status: "True"
+        wait_timeout: 300
+
+    - name: Display deployment status
+      debug:
+        msg: "Application {{ app_name }} deployed successfully to namespace {{ app_namespace }}"
+
+

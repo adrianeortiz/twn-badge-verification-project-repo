@@ -1,0 +1,55 @@
+name: Validate Configuration
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r app/requirements.txt
+        pip install requests ansible
+    
+    - name: Validate Python scripts
+      run: |
+        python3 -m py_compile scripts/*.py
+        echo "Python scripts validation passed"
+    
+    - name: Validate Dockerfile
+      run: |
+        docker build -t validate-test ./app --no-cache
+        echo "Dockerfile validation passed"
+    
+    - name: Validate Ansible playbooks
+      run: |
+        ansible-playbook --syntax-check ansible/playbooks/site.yml
+        ansible-playbook --syntax-check ansible/playbooks/deploy.yml
+        ansible-playbook --syntax-check ansible/playbooks/configure.yml
+        echo "Ansible playbooks validation passed"
+    
+    - name: Validate Kubernetes manifests
+      run: |
+        python3 scripts/render_manifests.py \
+          --image test-image \
+          --tag test-tag \
+          --namespace test-namespace \
+          --in k8s \
+          --out .validate_out
+        echo "Kubernetes manifests validation passed"
+        rm -rf .validate_out
+
+
